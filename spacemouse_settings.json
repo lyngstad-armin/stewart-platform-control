@@ -1,0 +1,86 @@
+{
+  "axes": [
+    {
+      "source": "x",
+      "sign": 1,
+      "v_max": 30.0,
+      "a_max": 60.0,
+      "min": -70.0,
+      "max": 70.0
+    },
+    {
+      "source": "y",
+      "sign": -1,
+      "v_max": 30.0,
+      "a_max": 60.0,
+      "min": -70.0,
+      "max": 70.0
+    },
+    {
+      "source": "z",
+      "sign": 1,
+      "v_max": 80.0,
+      "a_max": 500.0,
+      "min": 0.0,
+      "max": 70.0
+    },
+    {
+      "source": "pitch",
+      "sign": 1,
+      "v_max": 1.0,
+      "a_max": 1.4,
+      "min": -0.3,
+      "max": 0.3
+    },
+    {
+      "source": "roll",
+      "sign": 1,
+      "v_max": 1.0,
+      "a_max": 1.4,
+      "min": -0.3,
+      "max": 0.3
+    },
+    {
+      "source": "yaw",
+      "sign": 1,
+      "v_max": 2.0,
+      "a_max": 1.4,
+      "min": -0.6,
+      "max": 0.6
+    }
+  ],
+  "legs": [
+    {
+      "ext_min": 0.0,
+      "ext_max": 65.0
+    },
+    {
+      "ext_min": 0.0,
+      "ext_max": 65.0
+    },
+    {
+      "ext_min": 0.0,
+      "ext_max": 65.0
+    },
+    {
+      "ext_min": 0.0,
+      "ext_max": 65.0
+    },
+    {
+      "ext_min": 0.0,
+      "ext_max": 65.0
+    },
+    {
+      "ext_min": 0.0,
+      "ext_max": 65.0
+    }
+  ],
+  "leg_v_max": 150.0,
+  "leg_a_max": 1000.0,
+  "deadband": 0.12,
+  "expo": 0.3,
+  "fine_factor": 0.25,
+  "arm_button": 0,
+  "fine_button": 13,
+  "input_timeout": 0.3
+}
