@@ -1,5 +1,8 @@
+#Trajectory planner
 import numpy as np
 import bisect
+
+
 
 class SCurve:
     def __init__(self,d,v_max=19.3,a_max=65,j_max=220):

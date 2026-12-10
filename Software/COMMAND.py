@@ -1,3 +1,4 @@
+#Serial Feed to platform
 import serial, struct, time
 
 class Command:
@@ -12,6 +13,16 @@ class Command:
         self.package = [0x0000]*6
         
     def send_command(self,cmd_id):
+    
+#         words = self.package
+#         packed = struct.pack('>6H',*words)
+#         shifted = bytes([(b + self.OFFSET) & 0xFF for b in packed])
+#         packet = bytes([cmd_id]) + shifted
+#         assert len(packet) == 13
+#         print(packet)
+#         self.ser.write(packet)
+#         self.package = [0x0000]*6
+        
         words = self.package
         param = bytearray()
         for payload in words:
@@ -29,6 +40,8 @@ class Command:
     
     def pack_dir(self,data=[0,0,0,0,0,0]):
         datadir = list(data)
+        #Because there are ghosts in the machine leg 4 has to have the opposite direction sign
+        #datadir[3] = datadir[3]^1
         self.package = [x | (datadir[i] << 14) for i, x in enumerate(self.package)]
         
     def pack_speed(self,data=[0,0,0,0,0,0]):

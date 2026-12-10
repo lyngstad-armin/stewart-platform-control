@@ -183,3 +183,26 @@ class StewartPlatform:
     def pv(self):
         self.initpreview()
         self.preview()
+# Debug code
+# base_joints = Joints(height=0).create()
+# end_joints = Joints(height=280,offset=60).create()
+# platform = StewartPlatform(base_joints,end_joints)
+# print(platform.position(np.array([0,0,0]),np.eye(3)))
+# print(platform.velocity(np.array([0,0,0,0,0,0])))
+# platform.initpreview()
+# platform.preview()
+
+
+'''
+R1 = np.array([[1,0,0],[0,1,0],[0,0,1]])
+base = Joints(height=0, fleet=36.06/2, radius=161.5, offset=-30).create()
+end = Joints(height = 166.9, fleet=32.3/2, radius=108, offset=30).create()
+Platform = StewartPlatform(base, end, joint_height=0)
+Platform.position([0,0,20],R1)
+Platform.initpreview()
+Platform.preview()
+pi = np.pi
+R1 = np.array([[np.cos(pi/8),-np.sin(pi/8),0],[np.sin(pi/8),np.cos(pi/8),0],[0,0,1]])
+Platform.position([0,0,20],R1)
+Platform.pv()
+'''

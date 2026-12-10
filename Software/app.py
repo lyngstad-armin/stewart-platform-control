@@ -26,6 +26,7 @@ Run this file directly:  python app.py
 import json
 import os
 import shutil
+import threading
 import time
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, simpledialog
@@ -36,6 +37,8 @@ import SPIK
 import Rotation as R
 from COMMAND import Command
 from dry_serial import DryCommand
+import dry_serial
+from enc_link import EncCommand, EncoderModel, EncoderFault, forward_kinematics, magnet_text
 
 import theme
 import model
@@ -43,6 +46,7 @@ from model import new_trajectory_spec, build_multiaxis, timeline_span, sample_ti
 from live_view_panel import LiveViewPanel
 from spacemouse_panel import SpaceMousePanel
 from wave_panel import WavePanel
+from encoder_panel import EncoderPanel
 
 PIXELS_PER_SEC = 60
 ROW_HEIGHT = 46
@@ -55,6 +59,12 @@ STEP_CAP = 2**14 - 1     # 14-bit speed field in the MOTOR packet
 DEFAULT_PORT = 'COM6'
 POSE_FILE = 'last_pose.json'
 DRY_POSE_FILE = 'last_pose_dry.json'   # dry runs never touch the real pose
+ENC_CAL_FILE = 'encoder_cal.json'
+DRY_ENC_CAL_FILE = 'encoder_cal_dry.json'
+COUNTS_PER_REV = 4096
+CAL_MOVE_MM = 3.0          # calibration: each leg out this far and back
+STEPS_PER_REV = 400        # motor steps per turn as driven -- calibration compares
+CAL_SPEED_MM_S = 5.0
 
 PRESETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'presets')
 
@@ -538,6 +548,12 @@ class TrajectoryApp:
         self.R2 = R.R(axis=2, deg=False)
         self.R3 = R.R(axis=3, deg=False)
 
+        self._home_legs = np.asarray(self._legs_at([0.0] * 6), float)
+        # one encoder model per mode, so dry runs never touch the real calibration
+        self._enc_models = {False: EncoderModel(ENC_CAL_FILE, self._home_legs),
+                            True: EncoderModel(DRY_ENC_CAL_FILE, self._home_legs)}
+        self._enc_on = False
+
         self.timeline = []   # list of spec dicts, in add-order
         self.built = {}      # spec_id -> cached MultiAxisTrajectory
         self._next_id = 0
@@ -556,6 +572,7 @@ class TrajectoryApp:
             on_run_state=self._on_run_state,
             on_reset_pose=self._reset_pose,
             on_return_zero=self._return_to_zero,
+            before_start=self._enc_pre_run,
         )
         self.notebook.add(self.live_panel, text='Live View')
 
@@ -569,6 +586,7 @@ class TrajectoryApp:
             on_run_state=self._on_sm_run_state,
             on_reset_pose=self._reset_pose,
             on_return_zero=self._return_to_zero,
+            before_start=self._enc_pre_run,
         )
         self.notebook.add(self.sm_panel, text='SpaceMouse')
         self._home_after_sm = False
@@ -583,8 +601,20 @@ class TrajectoryApp:
             pose_file=self._pose_file,
             limits_fn=self._leg_limits,
             on_run_state=self._on_wave_run_state,
+            before_start=self._enc_pre_run,
         )
         self.notebook.add(self.wave_panel, text='Waves')
+
+        self.enc_panel = EncoderPanel(
+            self.notebook,
+            model_fn=lambda: self.enc_model,
+            open_link=self._enc_open_link,
+            prepare=self._enc_monitor_prepare,
+            on_set_home=self._enc_set_home,
+            on_calibrate=self._enc_calibrate,
+            set_busy=lambda on: self._set_busy('monitor', on),
+        )
+        self.notebook.add(self.enc_panel, text='Encoders')
 
         self.timeline_tab = TimelineTab(
             self.notebook, on_add=self.add_trajectory,
@@ -599,6 +629,7 @@ class TrajectoryApp:
         self.notebook.add(self.settings_tab, text='Axis Limits')
 
         self.trajectory_tabs = {}   # spec_id -> TrajectoryTab
+        self.root.after(300, self._enc_tick)
 
     # -- Connection / dry run --------------------------------------------
     def _build_connection_bar(self):
@@ -619,6 +650,17 @@ class TrajectoryApp:
         self.dry_chk.pack(side=tk.LEFT, padx=8)
         self.dry_badge = tk.Label(bar, text='', font=('TkDefaultFont', 9, 'bold'))
         self.dry_badge.pack(side=tk.LEFT)
+        ttk.Separator(bar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=8)
+        self.enc_var = tk.BooleanVar(value=False)
+        self.enc_chk = ttk.Checkbutton(bar, text='Encoders', variable=self.enc_var,
+                                       command=self._on_conn_change)
+        self.enc_chk.pack(side=tk.LEFT)
+        self.cl_var = tk.BooleanVar(value=True)
+        self.cl_chk = ttk.Checkbutton(bar, text='Closed loop', variable=self.cl_var,
+                                      command=self._on_conn_change)
+        self.cl_chk.pack(side=tk.LEFT, padx=(6, 4))
+        self.enc_lbl = ttk.Label(bar, text='', foreground=theme.TEXT_MUTED)
+        self.enc_lbl.pack(side=tk.LEFT, padx=4)
 
         # Plain attributes the worker threads read (Tk variables must only be
         # touched from the GUI thread). The controls are disabled during a run,
@@ -642,6 +684,9 @@ class TrajectoryApp:
     def _on_conn_change(self):
         self._dry = bool(self.dry_var.get())
         self._port = self.port_var.get().strip()
+        self._enc_on = bool(self.enc_var.get())
+        for m in self._enc_models.values():
+            m.closed_loop = self._enc_on and bool(self.cl_var.get())
         if self._dry:
             self.port_hint.config(text='not used in dry run', foreground=theme.TEXT_MUTED)
             self.dry_badge.config(text=' DRY RUN ', fg='white', bg='#d97706')
@@ -659,15 +704,375 @@ class TrajectoryApp:
         self.port_combo.config(state=state)
         self.refresh_btn.config(state=state)
         self.dry_chk.config(state=state)
+        self.enc_chk.config(state=state)
+        self.cl_chk.config(state=state)
 
     def _make_serial(self):
         """Real Command on the chosen port, or a DryCommand. Raises on a
         missing/busy port -- callers report it and end the run cleanly."""
         if self._dry:
+            if self._enc_on:
+                return dry_serial.make_dry_enc(self.enc_model)
             return DryCommand()
         if not self._port:
             raise RuntimeError('no serial port selected')
+        if self._enc_on:
+            return EncCommand(self._port, self.enc_model)
         return Command(port=self._port)
+
+    # -- Encoders ---------------------------------------------------------
+    @property
+    def enc_model(self):
+        return self._enc_models[self._dry]
+
+    def _read_pose_file(self):
+        path = self._pose_file()
+        with open(path) as f:
+            pose = np.array([float(x) for x in json.load(f)], float)
+        if pose.shape != (6,):
+            raise ValueError('expected 6 values')
+        return pose, path
+
+    def _write_pose_file(self, pose):
+        with open(self._pose_file(), 'w') as f:
+            json.dump([float(x) for x in pose], f)
+
+    def _enc_open_link(self):
+        """A link that can read the encoders, whether or not Encoders is ticked."""
+        if self._dry:
+            try:
+                pose, _ = self._read_pose_file()
+            except (OSError, ValueError):
+                pose = np.zeros(6)
+            dry_serial.SIM.ensure_legs(self._legs_at(pose))   # the simulated legs start there
+            return dry_serial.make_dry_enc(self.enc_model)
+        if not self._port:
+            raise RuntimeError('no serial port selected')
+        return EncCommand(self._port, self.enc_model)
+
+    def _enc_read(self):
+        """Open the link, take one encoder frame, close. GUI thread, no run active."""
+        ser = self._enc_open_link()
+        try:
+            f = ser.wait_frame()
+            try:
+                self._last_diag = ser.read_diag()
+            except Exception:
+                self._last_diag = None
+            return f
+        finally:
+            ser.close_reader()
+            try:
+                ser.ser.close()
+            except Exception:
+                pass
+
+    def _enc_bad_text(self, status, diag=None):
+        """Which legs the Pico flagged, and why (from its diagnostics)."""
+        diag = diag if diag is not None else getattr(self, '_last_diag', None)
+        legs = [i for i in range(6) if status >> i & 1]
+        if diag is None:
+            return ('Encoder trouble on ' + ', '.join(f'Leg{i + 1}' for i in legs)
+                    + '. (Old firmware: no details -- copy the new main.py and as5600.py '
+                      'to the Pico.)')
+        found = [ch for ch in range(8) if diag['found'] >> ch & 1]
+        lines = [f'Leg{i + 1}: {magnet_text(diag, i)} (gain {diag["agc"][i]})' for i in legs]
+        return ('Encoder trouble:\n' + '\n'.join(lines)
+                + f'\n\nAS5600s found on mux channels {found or "none"}. '
+                  'The Encoders tab (Monitor) shows this live.')
+
+    def _enc_status(self, msg):
+        for panel in (self.live_panel, self.sm_panel, self.wave_panel, self.enc_panel):
+            panel.status.set(msg)
+
+    def _enc_pre_run(self):
+        """Before any run (and Return to 0): find out where the legs really are
+        and make the saved pose agree, so every run starts from the truth.
+        Returns False to cancel the start."""
+        if not self._enc_on:
+            return True
+        m = self.enc_model
+        if not m.calibrated:
+            messagebox.showerror('Encoders', 'Encoders are on but not calibrated.\n\n'
+                                 'Put the platform at home and press Calibrate, or untick Encoders.')
+            return False
+        try:
+            counts, session, status, _ = self._enc_read()
+            pose, path = self._read_pose_file()
+        except Exception as e:
+            messagebox.showerror('Encoders', f'Could not read the encoders: {e}')
+            return False
+        if status:
+            messagebox.showerror('Encoders', self._enc_bad_text(status))
+            return False
+        expected = np.asarray(self._legs_at(pose), float)
+        if not m.referenced(session):
+            corr, ok = m.snap(counts, session, expected)
+            if not ok:
+                worst = int(np.argmax(np.abs(corr)))
+                messagebox.showerror(
+                    'Encoders',
+                    f'Can\'t tell where the legs are: Leg{worst + 1} reads {corr[worst]:+.1f} mm '
+                    f'from the saved pose ({path}) -- too far to trust the turn count.\n\n'
+                    'Move the platform to home by hand (motors off) and press Calibrate.')
+                return False
+        legs = m.legs(counts)
+        pose_meas, res = forward_kinematics(self._legs_at, legs, pose)
+        if res > 0.05:
+            messagebox.showerror('Encoders', f'Measured leg lengths don\'t form a valid pose '
+                                 f'(off by {res:.2f} mm). Check the calibration.')
+            return False
+        diff = float(np.max(np.abs(legs - expected)))
+        if diff > 0.05:
+            self._write_pose_file(pose_meas)
+            self._enc_status(f'pose corrected from encoders (legs were off by up to {diff:.2f} mm)')
+        m.peak = 0.0
+        m.corr_total = np.zeros(6)
+        return True
+
+    def _enc_monitor_prepare(self):
+        """Before Monitor: if calibrated but the turn count isn't pinned down
+        (Pico restarted), recover it from the saved pose. Never refuses
+        because of the encoders -- Monitor is how you look at a problem."""
+        m = self.enc_model
+        try:
+            counts, session, status, _ = self._enc_read()
+        except Exception as e:
+            messagebox.showerror('Encoders', f'Could not read the encoders: {e}')
+            return False
+        if m.calibrated and not m.referenced(session):
+            try:
+                pose, _ = self._read_pose_file()
+                corr, ok = m.snap(counts, session, self._legs_at(pose))
+                if not ok:
+                    self.enc_panel.status.set('turn count unknown (legs too far from the saved '
+                                              'pose) -- showing angles only; use Set home here')
+            except (OSError, ValueError):
+                pass
+        m.corr_total = np.zeros(6)
+        return True
+
+    def _enc_set_home(self):
+        """The platform is at home right now (e.g. homed by hand): make the
+        encoders and the saved pose agree with that. Keeps the calibrated
+        directions and mm per turn."""
+        if self._busy:
+            return
+        m = self.enc_model
+        if not m.calibrated:
+            messagebox.showerror('Set home here', 'Calibrate first -- Set home here only resets '
+                                 'the home angle, it needs the directions and mm per turn.')
+            return
+        mode = ' [DRY RUN]' if self._dry else ''
+        if not messagebox.askyesno('Set home here' + mode,
+                                   'Is the platform at home right now (every leg at its home '
+                                   'length)?\n\nThe encoders will take this as home and the saved '
+                                   'pose will be set to 0.'):
+            return
+        try:
+            counts, session, status, _ = self._enc_read()
+        except Exception as e:
+            messagebox.showerror('Set home here', f'Could not read the encoders: {e}')
+            return
+        if status:
+            messagebox.showerror('Set home here', self._enc_bad_text(status) + '\n\nNot changed.')
+            return
+        old = list(m.cal['home_raw'])
+        m.cal['home_raw'] = [int(c) % COUNTS_PER_REV for c in counts]
+        m.save()
+        m.reference_at_home(counts, session)
+        self._write_pose_file(np.zeros(6))
+        moved = [((n - o + COUNTS_PER_REV // 2) % COUNTS_PER_REV - COUNTS_PER_REV // 2)
+                 * m.cal['mm_per_rev'][i] * m.cal['sign'][i] / COUNTS_PER_REV for i, (n, o) in enumerate(zip(m.cal['home_raw'], old))]
+        self._enc_status('home set here; saved pose = 0 (legs were '
+                         + ', '.join(f'{x:+.2f}' for x in moved) + ' mm from the old home)')
+
+    def _enc_post_run(self):
+        """After a run: save the pose the encoders measured."""
+        m = self.enc_model
+        if not (self._enc_on and m.calibrated and m.ref is not None):
+            return
+        try:
+            counts, session, status, _ = self._enc_read()
+            pose, _ = self._read_pose_file()
+        except Exception as e:
+            self._enc_status(f'encoders: could not read after the run ({e})')
+            return
+        if not m.referenced(session):
+            m.ref = None
+            self._enc_status('encoders: the Pico restarted -- position re-checked at the next start')
+            return
+        legs = m.legs(counts)
+        pose_meas, res = forward_kinematics(self._legs_at, legs, pose)
+        if res < 0.05:
+            diff = float(np.max(np.abs(legs - np.asarray(self._legs_at(pose), float))))
+            self._write_pose_file(pose_meas)
+            if diff > 0.2:
+                self.live_panel.status.set(self.live_panel.status.get()
+                                           + f'  [encoders: legs ended {diff:.2f} mm from the plan]')
+
+    def _enc_tick(self):
+        m = self.enc_model
+        if not self._enc_on:
+            txt = ''
+        elif not m.calibrated:
+            txt = 'not calibrated'
+        elif m.ref is None:
+            txt = 'calibrated (position checked at next start)'
+        elif self._busy and time.perf_counter() - m.last_t < 0.5:
+            txt = f'legs within {m.dev:.2f} mm (peak {m.peak:.2f})'
+        else:
+            txt = f'ready (last run peak {m.peak:.2f} mm)'
+        if txt and m.closed_loop:
+            txt = 'closed loop -- ' + txt
+        self.enc_lbl.config(text=txt)
+        self.root.after(250, self._enc_tick)
+
+    def _enc_calibrate(self):
+        """Platform at home: move each leg out CAL_MOVE_MM and back, one at a
+        time, and learn from the encoders each leg's direction, mm per motor
+        turn, and that each encoder belongs to the leg it should."""
+        if self._busy:
+            return
+        mode = ' [DRY RUN]' if self._dry else ''
+        if not messagebox.askyesno(
+                'Calibrate encoders' + mode,
+                'The platform must be at home (all legs at their home length) right now.\n\n'
+                f'Each leg will move out {CAL_MOVE_MM:g} mm and back, one at a time '
+                f'(about {6 * 2 * CAL_MOVE_MM / CAL_SPEED_MM_S + 3:.0f} s).\n\nContinue?'):
+            return
+        if self._dry:
+            dry_serial.SIM.ensure_legs(self._home_legs)
+        self._set_busy('calibrate', True)
+        self._cal_result = None
+        threading.Thread(target=self._enc_cal_worker, daemon=True).start()
+        self._enc_status('calibrating encoders...')
+        self.root.after(100, self._enc_cal_wait)
+
+    def _enc_cal_wait(self):
+        if self._cal_result is None:
+            self.root.after(100, self._enc_cal_wait)
+            return
+        self._set_busy('calibrate', False)
+        ok, text = self._cal_result
+        self._enc_status('encoders calibrated' if ok else 'encoder calibration failed')
+        (messagebox.showinfo if ok else messagebox.showerror)('Calibrate encoders', text)
+
+    def _enc_cal_worker(self):
+        m = self.enc_model
+        ser = None
+        m.raw_mode = True             # see the encoders in the Pico's order, to learn it
+        try:
+            ser = self._enc_open_link()
+            ser.ON()
+
+            def frame():
+                time.sleep(0.15)                # let the leg settle
+                return ser.wait_frame()
+
+            def move(leg, direction, mm):
+                # The distance is what was actually commanded: step rate x the
+                # time between the first packet and the stop packet (the loop
+                # can't stop exactly on time, and the scale is only as good as
+                # this number).
+                # Both timestamps are taken the same way, right before the
+                # packet goes out, so any fixed delay cancels.
+                sps = int(round(CAL_SPEED_MM_S * FACTOR))
+                speeds = [sps if i == leg else 0 for i in range(6)]
+                t_start = None
+                dur = mm / CAL_SPEED_MM_S
+                while True:
+                    ser.pack_on([1 if x else 0 for x in speeds])
+                    ser.pack_dir([direction] * 6)
+                    ser.pack_speed(speeds)
+                    t = time.perf_counter()
+                    if t_start is not None and t - t_start >= dur:
+                        break
+                    ser.send_command(0x12)          # just MOTOR, no READ in between
+                    if t_start is None:
+                        t_start = t
+                    # last tick is shortened, so the move stops on time (back == out)
+                    time.sleep(min(DT, max(dur - (time.perf_counter() - t_start), 0.0)))
+                ser.package = [0] * 6               # stop: all off, speed 0
+                t_stop = time.perf_counter()
+                ser.send_command(0x12)
+                return sps * (t_stop - t_start) / FACTOR
+
+            c0, session, status, _ = frame()
+            if status:
+                try:
+                    dg = ser.read_diag()
+                except Exception:
+                    dg = None
+                raise RuntimeError(self._enc_bad_text(status, dg))
+            c0 = np.array(c0)
+            sign, mmpr, lines, problems, enc_index = [], [], [], [], []
+            for j in range(6):
+                before = np.array(frame()[0])
+                mm_out = move(j, 1, CAL_MOVE_MM)
+                out = np.array(frame()[0])
+                mm_back = move(j, 0, mm_out)
+                back = np.array(frame()[0])
+                d = out - before
+                k = int(np.argmax(np.abs(d)))          # the encoder this leg turns
+                if abs(d[k]) < 50:
+                    problems.append(f'Leg{j + 1}: no encoder moved (magnet, bracket, or the '
+                                    'leg did not move?)')
+                    sign.append(1); mmpr.append(STEPS_PER_REV / FACTOR); enc_index.append(j)
+                    continue
+                if k in enc_index:
+                    problems.append(f'Leg{j + 1} and Leg{enc_index.index(k) + 1} both turned '
+                                    f'encoder {k + 1}')
+                enc_index.append(k)
+                others = np.delete(np.abs(d), k)
+                if others.max() > 50:
+                    problems.append(f'Leg{j + 1}: another encoder moved too (by up to '
+                                    f'{others.max()} counts)')
+                sign.append(1 if d[k] > 0 else -1)
+                mmpr.append(mm_out * 4096 / abs(d[k]))
+                # leftover after coming back, beyond what the timing explains
+                ret = abs(abs(back[k] - before[k]) * mmpr[-1] / 4096 - abs(mm_out - mm_back))
+                lines.append(f'Leg{j + 1}: encoder {k + 1}, {"+" if d[k] > 0 else "-"} direction, '
+                             f'{mmpr[-1]:.3f} mm per motor turn, came back within {ret:.3f} mm')
+            c_end, _, _, _ = frame()
+            ser.OFF()
+            expect = STEPS_PER_REV / FACTOR
+            off = [x for x in mmpr if abs(x / expect - 1) > 0.05]
+            if off:
+                lines.append(f'\nNOTE: expected {expect:.3f} mm per turn ({STEPS_PER_REV} steps / '
+                             f'{FACTOR} steps per mm). If the legs really are this far off, FACTOR '
+                             'or the microstepping is wrong -- the encoders are right.')
+            spread = (max(mmpr) - min(mmpr)) / np.mean(mmpr)
+            if spread > 0.03:
+                problems.append(f'mm per turn differs between legs by {spread * 100:.0f}% -- '
+                                'check lead screws / microstepping')
+            if problems:
+                self._cal_result = (False, '\n'.join(problems + [''] + lines))
+                return
+            c0 = c0[enc_index]                    # leg order from here on
+            c_end = np.array(c_end)[enc_index]
+            m.cal = {'sign': sign, 'mm_per_rev': [round(x, 5) for x in mmpr],
+                     'home_raw': [int(c) % 4096 for c in c0], 'enc_index': enc_index}
+            m.save()
+            m.reference_at_home(c0, session)
+            # the legs are back near home, not exactly: save what they measure
+            pose, res = forward_kinematics(self._legs_at, m.legs(c_end), np.zeros(6))
+            self._write_pose_file(pose if res < 0.05 else np.zeros(6))
+            head = 'Saved to ' + m.cal_path
+            if enc_index != list(range(6)):
+                head += ('\n\nThe encoders are in a different order from the legs. That is fine '
+                         '-- the order is saved with the calibration, nothing to change on the Pico.')
+            self._cal_result = (True, head + '\n\n' + '\n'.join(lines))
+        except Exception as e:
+            self._cal_result = (False, f'Calibration stopped: {e}')
+        finally:
+            m.raw_mode = False
+            if ser is not None:
+                for step in (ser.OFF, ser.close_reader, ser.ser.close):
+                    try:
+                        step()
+                    except Exception:
+                        pass
 
     def _pose_file(self):
         if not self._dry:
@@ -886,15 +1291,21 @@ class TrajectoryApp:
             tab.set_enabled(enabled)
         self.timeline_tab.set_locked(not enabled)
         self.settings_tab.set_enabled(enabled)
+        if enabled:
+            self._enc_post_run()
         self._set_busy('live', not enabled)
 
     def _on_sm_run_state(self, state):
+        if state != 'running':
+            self._enc_post_run()
         self._set_busy('spacemouse', state == 'running')
         if state != 'running' and self._home_after_sm:
             self._home_after_sm = False
             self.root.after(200, self._return_to_zero)
 
     def _on_wave_run_state(self, state):
+        if state != 'running':
+            self._enc_post_run()
         self._set_busy('waves', state == 'running')
 
     def _set_busy(self, who, running):
@@ -912,6 +1323,7 @@ class TrajectoryApp:
                 btn.config(state=tk.NORMAL if free else tk.DISABLED)
         self.sm_panel.set_start_enabled(free)
         self.wave_panel.set_start_enabled(free)
+        self.enc_panel.set_idle(free)
         self._set_conn_enabled(free)
 
     # -- Return to 0 -------------------------------------------------------
@@ -947,6 +1359,8 @@ class TrajectoryApp:
             return
         lv = self.live_panel
         if lv._worker is not None and lv._worker.is_alive():
+            return
+        if not self._enc_pre_run():          # plan from where the legs really are
             return
         path = self._pose_file()
         try:
@@ -1110,6 +1524,9 @@ class TrajectoryApp:
                     break
 
                 send(effective)
+                check = getattr(SER, 'enc_check', None)
+                if check:
+                    L_est = L_est + check(L_est)   # fault check; closed loop: correction
                 panel.push(t, L_est.copy(), vel)
 
                 next_tick += DT
@@ -1118,6 +1535,8 @@ class TrajectoryApp:
                     time.sleep(delay)
                 elif delay < -DT:
                     next_tick = time.perf_counter()
+        except EncoderFault as e:
+            panel.error(f'ENCODER FAULT: {e} -- motors stopped')
         except Exception as e:
             panel.error(f'serial error mid-run ({e}) -- motors may still be running! '
                         'saved pose is the last commanded one')
@@ -1219,7 +1638,36 @@ class TrajectoryApp:
 
         global_timer = 0.0   # monotonic -- drives both sampling and the plot's x-axis
         was_paused = False
-        sent_moving = False  # last MOTOR packet had a non-zero speed
+
+        # Leg tracking, as in Return to 0 and Waves: L_est is where the legs
+        # actually are, from the speeds sent and how long each one ran. Each
+        # tick asks for the speed that gets from L_est to the plan's next
+        # point, so a late tick doesn't turn into overshoot. (The plan itself
+        # runs on its own DT clock; if ticks are slow it just runs slower.)
+        L_est = np.array(self._legs_at(start), dtype=float)
+        rate = np.zeros(6)
+        t_sent = [None]
+
+        def advance(to):
+            nonlocal L_est
+            if t_sent[0] is not None:
+                L_est = L_est + rate / FACTOR * (to - t_sent[0])
+            t_sent[0] = to
+
+        def send(speeds):
+            advance(time.perf_counter())
+            SER.pack_on([1 if x else 0 for x in speeds])
+            SER.pack_dir([1 if x > 0 else 0 for x in speeds])
+            SER.pack_speed([abs(int(x)) for x in speeds])
+            SER.MOTOR()
+            rate[:] = speeds
+
+        def speeds_to(L_target):
+            sps = np.clip(np.round((L_target - L_est) / DT * FACTOR), -STEP_CAP, STEP_CAP).astype(int)
+            return np.where(np.abs(sps) >= 11, sps, 0)       # firmware ignores < 11
+
+        check = getattr(SER, 'enc_check', None)
+        landed = False
 
         try:
             while True:
@@ -1228,17 +1676,14 @@ class TrajectoryApp:
 
                 if panel.paused():
                     if not was_paused:
-                        SER.pack_on([0] * 6)
-                        SER.pack_dir([0] * 6)
-                        SER.pack_speed([0] * 6)
-                        SER.MOTOR()
+                        send([0] * 6)
                         was_paused = True
-                        sent_moving = False
                     time.sleep(DT)
                     continue
                 was_paused = False
 
                 now = time.perf_counter()
+                advance(now)
                 global_timer += DT
 
                 local_curr = global_timer - t_curr
@@ -1269,22 +1714,12 @@ class TrajectoryApp:
                 leg = self.Platform.position(cur_X, Rabs)
                 vel = self.Platform.velocity(v)
 
-                vel_serial = [round(i * FACTOR) for i in vel]
-                dir_serial = [1 if x > 0 else 0 for x in vel_serial]
-                vel_serial = [abs(x) for x in vel_serial]
-                on_serial = [1 if x != 0 else 0 for x in vel_serial]
-
-                # Send while moving, plus ONE all-zero packet when motion
-                # stops -- the firmware holds the last speed until told
-                # otherwise, so a gap between moves used to keep creeping at
-                # the final small speed.
-                moving = vel_serial != [0, 0, 0, 0, 0, 0]
-                if moving or sent_moving:
-                    SER.pack_on(on_serial)
-                    SER.pack_dir(dir_serial)
-                    SER.pack_speed(vel_serial)
-                    SER.MOTOR()
-                    sent_moving = moving
+                # Send every tick, zeros included: the firmware's command
+                # timeout stops the motors if packets stop, and with encoders
+                # on each packet also fetches the legs' measured positions.
+                send(speeds_to(np.asarray(leg, float)))
+                if check:
+                    L_est = L_est + check(L_est)   # fault check; closed loop: correction
 
                 panel.push(global_timer, leg, vel)
                 final_X, final_ang = cur_X, cur_ang
@@ -1300,15 +1735,36 @@ class TrajectoryApp:
                         t_curr = t_next
                         t_next = None
                     else:
+                        landed = True
                         break
 
                 elapsed = time.perf_counter() - now
                 if elapsed < DT:
                     time.sleep(DT - elapsed)
+
+            # Plan finished: keep ticking until the legs are on the last point.
+            if landed:
+                L_end = np.asarray(leg, float)
+                t_give_up = time.perf_counter() + 1.0
+                while time.perf_counter() < t_give_up and not panel.stop_requested():
+                    time.sleep(DT)
+                    advance(time.perf_counter())
+                    sps = speeds_to(L_end)
+                    send(sps)
+                    if check:
+                        L_est = L_est + check(L_est)
+                    if not np.any(sps):
+                        break
+        except EncoderFault as e:
+            panel.error(f'ENCODER FAULT: {e} -- motors stopped')
         except Exception as e:
             panel.error(f'serial error mid-run ({e}) -- motors may still be running! '
                         'saved pose is the last commanded one')
         finally:
+            try:
+                send([0] * 6)
+            except Exception:
+                pass
             for step in (SER.OFF, SER.print, SER.ser.close):
                 try:
                     step()

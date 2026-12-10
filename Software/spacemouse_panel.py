@@ -62,6 +62,11 @@ from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 
 import theme
+try:
+    from enc_link import EncoderFault
+except Exception:                      # encoders not installed
+    class EncoderFault(Exception):
+        pass
 
 AXES = ['X1', 'X2', 'X3', 'R1', 'R2', 'R3']
 UNITS = ['mm', 'mm', 'mm', 'rad', 'rad', 'rad']
@@ -70,6 +75,9 @@ LEG_COLORS = ['red', 'blue', 'green', 'orange', 'gold', 'black']
 STEP_CAP = 2 ** 14 - 1          # 14-bit speed field in the MOTOR packet
 FIRMWARE_MIN_SPS = 11           # firmware stops a motor below this step rate
 PLOT_WINDOW_S = 10.0
+LEG_EXT_MIN, LEG_EXT_MAX = 0.0, 70.0      # mm from home; home = fully retracted
+OLD_PLACEHOLDER_EXT = (-40.0, 40.0)       # the early default, replaced on load
+
 SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              'spacemouse_settings.json')
 
@@ -86,8 +94,8 @@ def _default_settings():
     return {
         'axes': axes,
         # Leg extension limits, mm, relative to the leg length at pose 0.
-        # Placeholder values -- set these to your actuators' real stroke.
-        'legs': [{'ext_min': 0, 'ext_max': 40.0} for _ in range(6)],
+        # Home (pose 0) is fully retracted, so nothing below 0; 70 mm stroke.
+        'legs': [{'ext_min': LEG_EXT_MIN, 'ext_max': LEG_EXT_MAX} for _ in range(6)],
         'leg_v_max': 60.0,      # mm/s, per leg (hard cap: STEP_CAP / FACTOR)
         'leg_a_max': 150.0,     # mm/s^2, braking when approaching a leg limit
         'deadband': 0.08,       # normalised puck deflection
@@ -113,6 +121,10 @@ def load_settings():
                 if isinstance(ax, dict):
                     s['axes'][i].update({kk: ax[kk] for kk in s['axes'][i] if kk in ax})
         elif k == 'legs' and isinstance(v, list):
+            # an untouched copy of the old +-40 placeholder is replaced by the real stroke
+            if all(isinstance(lg, dict) and (lg.get('ext_min'), lg.get('ext_max'))
+                   == OLD_PLACEHOLDER_EXT for lg in v):
+                continue
             for i, lg in enumerate(v[:6]):
                 if isinstance(lg, dict):
                     s['legs'][i].update({kk: lg[kk] for kk in s['legs'][i] if kk in lg})
@@ -378,7 +390,7 @@ class SpaceMouseReader:
 class SpaceMousePanel(ttk.Frame):
     def __init__(self, master, legs_fn, home_legs, make_serial, factor, dt,
                  pose_file='last_pose.json', on_run_state=None, on_reset_pose=None,
-                 on_return_zero=None):
+                 on_return_zero=None, before_start=None):
         """
         legs_fn(pose)  : pose [X1,X2,X3,R1,R2,R3] -> np.array of 6 leg lengths (IK)
         home_legs      : leg lengths at pose 0 (extension limits are relative to this)
@@ -399,6 +411,7 @@ class SpaceMousePanel(ttk.Frame):
         self.on_run_state = on_run_state
         self.on_reset_pose = on_reset_pose
         self.on_return_zero = on_return_zero
+        self.before_start = before_start    # -> False cancels the start (encoder check)
 
         self.settings = load_settings()   # replaced atomically on Apply
 
@@ -681,6 +694,8 @@ class SpaceMousePanel(ttk.Frame):
     def _on_start(self):
         if self._worker is not None and self._worker.is_alive():
             return
+        if self.before_start and not self.before_start():
+            return
         self.stop_event.clear()
         self.armed.clear()
         self.arm_var.set(False)
@@ -831,6 +846,9 @@ class SpaceMousePanel(ttk.Frame):
             self._status(f'{reader.name} connected{dry} -- arm with SpaceMouse button '
                          f'{self.settings["arm_button"]} or the checkbox, Esc disarms')
             self._run(reader, ser, dt)
+        except EncoderFault as e:
+            self._note = f'ENCODER FAULT: {e} -- motors stopped'
+            self._status(self._note)
         except OSError as e:     # pyserial's SerialException is an OSError
             self._note = f'serial error mid-run ({e}) -- motors may still be running!'
             self._status(self._note)
@@ -887,6 +905,14 @@ class SpaceMousePanel(ttk.Frame):
 
     def _run(self, reader, ser, dt):
         v_cmd = np.zeros(6)         # commanded pose velocity (after shaping/limits)
+        # Leg tracking (as in Waves / Return to 0): L_est is where the legs
+        # are from the step rates actually sent and how long each ran. Each
+        # tick asks for the speed that takes L_est to the next planned point,
+        # and with closed loop on the encoders nudge L_est to the truth.
+        L_est = np.array(self.legs_fn(self._track[0]), float)
+        rate = np.zeros(6)
+        t_rate = None
+        check = getattr(ser, 'enc_check', None)
         prev_arm_btn = 0
         stop_since = None
         t0 = time.perf_counter()
@@ -1002,19 +1028,28 @@ class SpaceMousePanel(ttk.Frame):
 
             # 6. Leg speeds -> step rates; send every tick (zeros included)
             leg_vel = (L_next - L_cur) / dt
-            sps = np.clip(np.round(leg_vel * self.factor), -STEP_CAP, STEP_CAP).astype(int)
+            t_new = time.perf_counter()
+            if t_rate is not None:
+                L_est = L_est + rate / self.factor * (t_new - t_rate)
+            sps = np.clip(np.round((L_next - L_est) / dt * self.factor),
+                          -STEP_CAP, STEP_CAP).astype(int)
+            sps = np.where(np.abs(sps) >= FIRMWARE_MIN_SPS, sps, 0)
             speed = [abs(int(x)) for x in sps]
             ser.pack_on([1 if x != 0 else 0 for x in speed])
             ser.pack_dir([1 if x > 0 else 0 for x in sps])
             ser.pack_speed(speed)
             ser.MOTOR()
-            t_new = time.perf_counter()
+            rate[:] = sps
+            t_rate = t_new
             self._track = (self._pose_at(t_new), v_cmd.copy(), t_new)
+            if check:
+                L_est = L_est + check(L_est)   # fault check; closed loop: correction
 
             # Drain the firmware's one-byte replies so they don't pile up;
             # 0xFF means it hit an exception.
             try:
-                waiting = ser.ser.in_waiting
+                # with encoders on, a reader thread owns the port -- don't steal from it
+                waiting = 0 if hasattr(ser, 'enc_check') else ser.ser.in_waiting
                 if waiting:
                     reply = ser.ser.read(waiting)
                     if b'\xff' in reply and not warned_reply:

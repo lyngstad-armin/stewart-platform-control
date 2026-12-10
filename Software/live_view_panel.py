@@ -27,7 +27,7 @@ class LiveViewPanel(ttk.Frame):
     def __init__(self, master, n_channels=6, labels=None, colors=None,
                  titles=('Leg Position', 'Leg Velocity'), refresh_ms=50,
                  target=None, args=(), kwargs=None, on_run_state=None,
-                 on_reset_pose=None, on_return_zero=None):
+                 on_reset_pose=None, on_return_zero=None, before_start=None):
         """
         target        : function run on the background thread when Start is
                          pressed, called as target(panel, *args, **kwargs).
@@ -51,6 +51,7 @@ class LiveViewPanel(ttk.Frame):
         self.on_run_state = on_run_state
         self.on_reset_pose = on_reset_pose
         self.on_return_zero = on_return_zero
+        self.before_start = before_start    # -> False cancels the start (encoder check)
 
         self.q = queue.Queue()
         self._finished = threading.Event()
@@ -209,6 +210,8 @@ class LiveViewPanel(ttk.Frame):
             self.status.set('no target set')
             return
         if self._worker is not None and self._worker.is_alive():
+            return
+        if self.before_start and not self.before_start():
             return
 
         self.stop_event.clear()

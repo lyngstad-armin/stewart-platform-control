@@ -42,6 +42,11 @@ from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 
 import theme
+try:
+    from enc_link import EncoderFault
+except Exception:                      # encoders not installed
+    class EncoderFault(Exception):
+        pass
 import waves as W
 
 STEP_CAP = 2 ** 14 - 1
@@ -110,7 +115,8 @@ def load_settings():
 
 class WavePanel(ttk.Frame):
     def __init__(self, master, platform, legs_fn, make_serial, factor, dt,
-                 pose_file='last_pose.json', limits_fn=None, on_run_state=None):
+                 pose_file='last_pose.json', limits_fn=None, on_run_state=None,
+                 before_start=None):
         """
         platform    : SPIK.StewartPlatform (geometry for the vectorised IK check)
         legs_fn     : pose -> 6 leg lengths (the app's IK, used live)
@@ -127,6 +133,7 @@ class WavePanel(ttk.Frame):
         self.pose_file = pose_file
         self.limits_fn = limits_fn
         self.on_run_state = on_run_state
+        self.before_start = before_start    # -> False cancels the start (encoder check)
 
         self.settings = load_settings()
         self.series = None
@@ -612,6 +619,8 @@ class WavePanel(ttk.Frame):
     def _on_start(self):
         if self._worker is not None and self._worker.is_alive():
             return
+        if self.before_start and not self.before_start():
+            return
         if not self._on_apply():
             if self.report is not None and not self.report['ok']:
                 messagebox.showerror('Waves', 'This sea state exceeds the leg limits:\n\n'
@@ -777,6 +786,9 @@ class WavePanel(ttk.Frame):
                     finished = True
                     break
                 send(eff)
+                check = getattr(ser, 'enc_check', None)
+                if check:
+                    L_est = L_est + check(L_est)   # fault check; closed loop: correction
                 last_pose = W.apply_pivot(start + M @ (amp * ws.at(t)), start, pivot)[0]
                 self.q.put(('data', {'t': t, 'mot': list(last_pose - start),
                                      'ship': list(M.T @ (last_pose - start))}))
@@ -792,6 +804,8 @@ class WavePanel(ttk.Frame):
                     time.sleep(delay)
                 elif delay < -dt:
                     next_tick = time.perf_counter()
+        except EncoderFault as e:
+            note = f'ENCODER FAULT: {e} -- motors stopped'
         except Exception as e:
             note = f'serial error mid-run ({e}) -- motors may still be running!'
         finally:
